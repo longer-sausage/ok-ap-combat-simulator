@@ -1,0 +1,33 @@
+name: Test
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.32"
+      - name: Keep generated data and caches out of Git
+        run: |
+          $tracked = git ls-files --cached --ignored --exclude-from=.gitignore
+          if ($tracked) { throw "Tracked files match .gitignore: $tracked" }
+      - run: uv sync --locked
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked python -m unittest discover -s tests
+      - run: uv run --locked ap-sim replay --verify
+      - run: uv run --locked ap-sim bench --suite all --quiet
+      - name: Verify extraction against the pinned CN release
+        if: github.event_name == 'workflow_dispatch'
+        run: uv run --locked ap-sim sync-data --check
+      - run: uv build
+      - run: uv run --locked python tools/check_dist.py

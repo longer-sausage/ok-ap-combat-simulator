@@ -1,0 +1,18 @@
+# Python and uv
+/.venv/
+__pycache__/
+*.py[cod]
+/.ruff_cache/
+/dist/
+
+# Local runtime files
+/cache/
+/reports/
+/logs/
+
+# Combat exports outside the default directories
+replay_data.json
+golden_behavior_traces.json
+combat_*.zip
+ast_*Config.json
+*_frames_*.json
