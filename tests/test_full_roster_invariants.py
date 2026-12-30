@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import ok_ap_combat_simulator as sim
 from ok_ap_combat_simulator import invariants
+from ok_ap_combat_simulator.game_data import switch_frame, timings
 from tests.host import (
     TAG_BOSS_BROKEN,
     VISION_KEYS,
@@ -19,7 +20,9 @@ from tests.host import (
     CharFactory,
     CombatPolicy,
     DefaultScheduler,
+    InterruptKind,
     PerformResult,
+    RoleAssaultBehavior,
     RoleDPSBehavior,
     act_custom,
 )
@@ -27,6 +30,21 @@ from tests.host import (
 
 def _all_builtin_char_names() -> tuple[str, ...]:
     return tuple(spec.canonical_name for spec in CharFactory().characters)
+
+
+_REPRESENTATIVE_TEAMS: tuple[tuple[str, ...], ...] = (
+    ("MinamotoChiyo", "Cathbelle", "LanXiangzi"),
+    ("MinamotoChiyo", "Cathbelle", "Luruka"),
+    ("MinamotoChiyo", "Abby", "Luruka"),
+    ("Morwyn", "Mitty", "Starborn"),
+    ("Peipei", "Cathbelle", "Anais"),
+    ("Peipei", "Abby", "Luruka"),
+    ("Ruby", "Faridah", "Luruka"),
+    ("Ruby", "Mitty", "Luruka"),
+    ("Shalle", "Abby", "Luruka"),
+    ("TushanXiaoyu", "Starborn", "Mitty"),
+    ("TushanXiaoyu", "Maple", "Metsa"),
+)
 
 
 class FullRosterInvariantSimTest(unittest.TestCase):
@@ -559,3 +577,165 @@ class FullRosterInvariantSimTest(unittest.TestCase):
                     expected_base = w.combat.task.active_time()
                     beh._record_r_e_refresh()
                     self.assertAlmostEqual(beh._e_recharges[0], expected_base + beh.E_CD, places=4)
+
+    def test_all_builtin_chars_frame_failure_or_switch_out_does_not_set_cooldown_backoff(self) -> None:
+        """全角色：HUD 不可见（取帧失败）或角色已切出时，执行技能/收尾步不得误记 E/R 冷却退避。"""
+        cd_suffixes = ("_e_cd", "_r_used", "_r_buff")
+        for char_name in _all_builtin_char_names():
+            for mode in ("hud_hidden", "switched_out"):
+                with self.subTest(char=char_name, mode=mode):
+                    w = self._make_world(f"no_cd_on_{mode}_{char_name}", (char_name, "BaseChar", "BaseChar"))
+                    char = w.combat.chars[0]
+                    beh = w.scheduler.behavior_for(char)
+                    w.combat.state.timers.clear()
+                    steps = list(beh.plan_actions() or ())
+                    # 模拟 E/R 在当前帧不可见或已切出
+                    if mode == "hud_hidden":
+                        w.combat.state.hud_visible = False
+                    else:
+                        w.combat.state.current_index = 1
+                    with patch.object(char, "skill_ready", return_value=False):
+                        for step in steps:
+                            if step.kind == "char_op":
+                                beh.execute_char_op(step.op, step.params)
+                            elif step.kind == "custom" and step.fn is not None:
+                                step.fn(w.combat, beh)
+                    active_timers = [
+                        key
+                        for key in list(w.combat.state.timers._entries)
+                        if w.combat.state.timers.is_active(key)
+                        and isinstance(key, tuple)
+                        and any(isinstance(part, str) and part.endswith(cd_suffixes) for part in key)
+                    ]
+                    self.assertEqual(
+                        active_timers,
+                        [],
+                        f"{char_name} 在 {mode} 下误记了冷却退避计时器: {active_timers}",
+                    )
+
+    def test_all_builtin_chars_attack_intervals_and_assault_cadence(self) -> None:
+        """全角色：所有内置角色均声明有效逐段普攻间隔，且 RoleAssaultBehavior 实际按段驱动普攻冷却。"""
+        assault_checked = 0
+        for char_name in _all_builtin_char_names():
+            with self.subTest(char=char_name):
+                w = self._make_world(f"cadence_{char_name}", (char_name, "BaseChar", "BaseChar"))
+                char = w.combat.chars[0]
+                intervals = getattr(char, "ATTACK_STEP_INTERVALS", ())
+                self.assertTrue(intervals, f"{char_name} 缺少 ATTACK_STEP_INTERVALS")
+                for seg, expected in enumerate(intervals):
+                    self.assertGreater(expected, 0.0)
+                    self.assertAlmostEqual(char.attack_interval_for(seg), expected, places=4)
+                beh = w.scheduler.behavior_for(char)
+                if isinstance(beh, RoleAssaultBehavior) and type(beh) is RoleAssaultBehavior:
+                    assault_checked += 1
+                    w.combat.state.timers.clear()
+                    beh.op_assault_init()
+                    # 让 heavy_cd 保持激活，连续触发两次普攻 tick，验证按段写入 attack_cd
+                    w.combat.state.timers.set(("action", beh.index, "heavy_cd"), 5.0)
+                    attack_key = ("action", beh.index, "attack_cd")
+                    observed: list[float] = []
+                    for _ in range(min(3, len(intervals))):
+                        beh._step_frame = object()
+                        with patch.object(beh, "skill_ready", return_value=False):
+                            beh.op_assault_tick()
+                        observed.append(round(w.combat.state.timers.remaining(attack_key), 2))
+                        w.combat.state.timers.cancel(attack_key)
+                    self.assertEqual(observed, [round(v, 2) for v in intervals[: len(observed)]])
+        self.assertGreater(assault_checked, 0)
+
+    def test_all_team_axes_switch_cancel_steps_do_not_block_switch(self) -> None:
+        """全队伍轴与全角色：所有 ActionStep 掩码有效，且标记为合轴重击的动作不得屏蔽 SWITCH。"""
+        for team in _REPRESENTATIVE_TEAMS:
+            with self.subTest(team=team):
+                w = self._make_world(f"axis_mask_{'_'.join(team)}", team)
+                for char in w.combat.chars:
+                    beh = w.scheduler.behavior_for(char)
+                    for step in beh.plan_actions() or ():
+                        self.assertIsInstance(step.interrupt_block, InterruptKind)
+                        if step.params.get("switch_cancel"):
+                            self.assertNotIn(
+                                InterruptKind.SWITCH,
+                                step.interrupt_block,
+                                f"{team}/{char.char_name}/{step.name} switch_cancel=True 不应屏蔽 SWITCH",
+                            )
+
+    def test_all_team_axes_break_handoff_conditions_are_non_reentrant_and_off_field_safe(self) -> None:
+        """全队伍轴：破防事件与交接复核条件不得调用前台无帧 skill_ready()，且后台 skill_ready() 恒假时不阻断交接。"""
+        for team in _REPRESENTATIVE_TEAMS:
+            for on_field_idx in range(len(team)):
+                with self.subTest(team=team, on_field=team[on_field_idx]):
+                    w = self._make_world(f"reentrant_{'_'.join(team)}_{on_field_idx}", team, duration=15.0)
+                    w.combat.state.current_index = on_field_idx
+                    w.combat.task.frame = object()
+                    w.scheduler._ensure_rules_loaded()
+                    for ch in w.combat.chars:
+                        w.combat.slot_state(ch).burst_ready = False
+
+                    # 在场角色禁止无帧 skill_ready()（实机会经 action_frames 触发 _on_frame 重入递归），
+                    # 后台角色模拟实机行为恒返回 False。
+                    patches = []
+                    for ch in w.combat.chars:
+                        beh = w.scheduler.behavior_for(ch)
+
+                        def _guard(key: str, *, frame=None, _ch=ch, _team=team) -> bool:
+                            if _ch.is_current_char:
+                                self.assertIsNotNone(
+                                    frame,
+                                    f"{_team} 中 {_ch.char_name} 在事件/交接条件内调用了无帧 skill_ready({key!r})",
+                                )
+                            return False
+
+                        patches.append(patch.object(beh, "skill_ready", side_effect=_guard))
+                    with patches[0], patches[1], patches[2]:
+                        w.combat.set_boss(True)
+                        w.combat.emit("boss.broken")
+                        w.scheduler.process_events()
+                        w.scheduler.apply_pending_switch(w.combat.chars[on_field_idx])
+
+    def test_all_builtin_chars_hud_loss_during_break_preserves_break_cycle(self) -> None:
+        """全角色：破防期间暂时丢失 HUD（BossState 默认值）不得误判为破防恢复并推进 _break_cycle。"""
+        for char_name in _all_builtin_char_names():
+            with self.subTest(char=char_name):
+                w = self._make_world(f"hud_loss_{char_name}", (char_name, "BaseChar", "BaseChar"), duration=10.0)
+                w.scheduler._ensure_rules_loaded()
+                w.combat.state.boss = BossState(present=True, broken=True)
+                w.scheduler._sync_state()
+                cycle_before = w.scheduler._break_cycle
+                # 模拟 hide_hud() / 暂时识别不到首领血条
+                w.combat.state.boss = BossState(present=False, broken=False)
+                w.scheduler._sync_state()
+                self.assertEqual(
+                    w.scheduler._break_cycle,
+                    cycle_before,
+                    f"{char_name} 在破防期间 HUD 暂时不可见时误推进了 _break_cycle",
+                )
+                # 恢复可见仍在破防，随后真正破防恢复才推进周期
+                w.combat.state.boss = BossState(present=True, broken=True)
+                w.scheduler._sync_state()
+                self.assertEqual(w.scheduler._break_cycle, cycle_before)
+                w.combat.state.boss = BossState(present=True, broken=False)
+                w.scheduler._sync_state()
+                self.assertEqual(w.scheduler._break_cycle, cycle_before + 1)
+
+    def test_all_builtin_chars_opening_retry_budget_covers_entry_stiffness(self) -> None:
+        """全角色：调度器首拍重试预算必须覆盖全角色解包入场星携技的最大后摇僵直，避免首拍空转。"""
+        enter_dash = float(timings().get("enter_dash", 0.25))
+        pre_input = float(timings().get("pre_input", 0.35))
+        for char_name in _all_builtin_char_names():
+            cancel_at = float(switch_frame(char_name, "entry").get("cancel_at", 0.0))
+            if cancel_at <= enter_dash or cancel_at > 3.0:
+                continue
+            with self.subTest(char=char_name, cancel_at=cancel_at):
+                stiffness = cancel_at - enter_dash
+                needed_wait = max(0.0, stiffness - pre_input)
+                self.assertGreaterEqual(
+                    DefaultScheduler.OPENING_STEP_RETRY_WINDOW,
+                    needed_wait,
+                    f"{char_name} 入场僵直 {stiffness:.2f}s（预输入前需等 {needed_wait:.2f}s）超出 OPENING_STEP_RETRY_WINDOW",
+                )
+                needed_ticks = int(needed_wait / 0.08) + 1
+                self.assertGreaterEqual(
+                    DefaultScheduler.OPENING_STEP_RETRY_LIMIT,
+                    needed_ticks,
+                    f"{char_name} 入场僵直需 {needed_ticks} 次吞键重试，超出 OPENING_STEP_RETRY_LIMIT",
+                )
