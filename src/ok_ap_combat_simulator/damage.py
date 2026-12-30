@@ -2,7 +2,7 @@
 
 import heapq
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from itertools import count
 from math import isfinite
 
@@ -21,10 +21,14 @@ class Panel:
     level: int = 10
     interval: float = 0.20
     q_pct: float | None = None
+    frame_limited_normals: bool = False
+    stagger_multiplier: float = 1.0
 
     def __post_init__(self):
         if (
-            not all(isfinite(x) and x >= 0 for x in asdict(self).values() if x is not None)
+            not isinstance(self.frame_limited_normals, bool)
+            or type(self.stagger_multiplier) not in (int, float)
+            or not all(isfinite(x) and x >= 0 for x in asdict(self).values() if x is not None)
             or not 0 <= self.crit <= 1
             or not self.interval
             or not isinstance(self.level, int)
@@ -41,10 +45,24 @@ class Target:
     unit: int = 0
     collision: int = 0
     overload_pct: float | None = None
+    element_multipliers: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self):
         if (
-            any(not isfinite(x) or x < 0 for x in asdict(self).values() if x is not None)
+            not isinstance(self.element_multipliers, dict)
+            or any(k not in ELEMENTS.values() for k in self.element_multipliers)
+            or any(
+                type(x) not in (float, int) or not isfinite(x) or x < 0
+                for x in (
+                    self.defense_ratio,
+                    self.resistance,
+                    self.broken_multiplier,
+                    self.unit,
+                    self.collision,
+                    self.overload_pct if self.overload_pct is not None else 0,
+                    *self.element_multipliers.values(),
+                )
+            )
             or self.resistance > 1
             or str(self.collision) not in current_data()["weakness"]["0"]
         ):
@@ -214,6 +232,8 @@ class Settlement:
                 weakness=weakness,
                 broken=t.broken_multiplier if self.broken else 1,
             )
+            if element in t.element_multipliers:
+                factors["element"] = t.element_multipliers[element]
             if kind == "overload":
                 factors["overload"] = (1 + b["overload"]) * (1.2 if n == "Morwyn" else 1)
             else:
@@ -544,6 +564,16 @@ class Settlement:
                 "events": len(covered),
                 "damage_share": sum(h["amount"] for h in covered) / total if total else None,
             }
+        # 未启用可选模型时保持既有回放报告的字段和数值不变。
+        panels = {n: asdict(p) for n, p in self.panels.items()}
+        for panel in panels.values():
+            if not panel["frame_limited_normals"]:
+                del panel["frame_limited_normals"]
+            if panel["stagger_multiplier"] == 1:
+                del panel["stagger_multiplier"]
+        target = asdict(self.target)
+        if not target["element_multipliers"]:
+            del target["element_multipliers"]
         return {
             "model": "single_target_estimate_v1",
             "assumptions": [
@@ -554,8 +584,8 @@ class Settlement:
             ],
             "version": current_data()["version"],
             "unity_version": current_data()["unity_version"],
-            "panels": {n: asdict(p) for n, p in self.panels.items()},
-            "target": asdict(self.target),
+            "panels": panels,
+            "target": target,
             "duration": self.limit,
             "total": total,
             "dps": total / self.limit,

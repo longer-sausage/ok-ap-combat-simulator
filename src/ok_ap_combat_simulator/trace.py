@@ -69,6 +69,7 @@ def extract_empty_visits(trace: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 )
             waiting = True
             start_idx = i
-        elif kind in ACTION_KINDS:
+        elif kind in ACTION_KINDS or (kind == "world" and ev.get("detail", {}).get("event") == "external_switch"):
+            # 系统换人中断当前回合，接替者也不算调度器主动切入。
             waiting = False
     return details

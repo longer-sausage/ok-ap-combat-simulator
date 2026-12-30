@@ -18,7 +18,7 @@ from zipfile import BadZipFile
 from . import build_data, golden
 from .benchmark import compare_reports, run_benchmark
 from .engine import SimWorld
-from .fault_injection import FaultProfile, run_monte_carlo
+from .fault_injection import FaultProfile, knockout_variants, run_monte_carlo
 from .reporting import print_comparison, print_gantt, print_summary
 from .scenarios import build_scenarios
 from .scheduler_loader import LoadedScheduler, load_scheduler
@@ -80,7 +80,9 @@ def _parser() -> argparse.ArgumentParser:
     faults.add_argument("--filter", default="", help="按套件或场景名子串过滤")
     faults.add_argument("--runs", type=int, default=10, help="每个场景的仿真轮数")
     faults.add_argument("--seed", type=int, default=42)
-    faults.add_argument("--swallow", type=float, default=0.08, help="吞键概率")
+    faults.add_argument("--swallow", type=float, default=0.08, help="技能吞键概率")
+    faults.add_argument("--switch-swallow", type=float, default=0.0, help="每次切人按键被吞的概率（默认 0）")
+    faults.add_argument("--knockout", action="store_true", help="依次模拟每个槽位倒地后恢复，每个槽位独立运行")
     faults.add_argument("--delayed-cd", type=float, default=0.15, help="技能确认延迟概率")
     faults.add_argument("--jitter", type=float, default=0.05, help="视觉快照丢失概率")
     faults.set_defaults(handler=_faults)
@@ -319,11 +321,14 @@ def _bench(args: argparse.Namespace, scheduler: LoadedScheduler) -> int:
 
 def _faults(args: argparse.Namespace, scheduler: LoadedScheduler) -> int:
     cases = build_suite(args.suite, name_filter=args.filter)
+    if args.knockout:
+        cases = [(tag, variant) for tag, spec in cases for variant in knockout_variants(spec)]
     if not cases:
         raise ValueError("过滤条件未匹配到任何场景")
     profile = FaultProfile(
         seed=args.seed,
         swallow_prob=args.swallow,
+        switch_swallow_prob=args.switch_swallow,
         delayed_cd_prob=args.delayed_cd,
         jitter_vision_prob=args.jitter,
     )
@@ -338,6 +343,8 @@ def _faults(args: argparse.Namespace, scheduler: LoadedScheduler) -> int:
             f"vio={len(report['violations'])} err={len(report['errors'])}"
         )
         if report["errors"] or report["violations"]:
+            if report["errors"]:
+                print(f"  {report['errors'][0]}")
             failed += 1
     return 1 if failed else 0
 

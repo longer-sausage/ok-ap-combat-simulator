@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import random
 import unittest
+from unittest.mock import patch
 
 import ok_ap_combat_simulator as sim
 from ok_ap_combat_simulator import benchmark as bench
@@ -10,6 +12,7 @@ from ok_ap_combat_simulator import fault_injection as fi
 from ok_ap_combat_simulator import invariants
 from ok_ap_combat_simulator.game_data import runtime_data, skill_frame, switch_frame
 from ok_ap_combat_simulator.suites import build_suite
+from ok_ap_combat_simulator.trace import extract_empty_visits
 from tests.host import SkillCastResult
 
 DATA = runtime_data()
@@ -17,6 +20,277 @@ TIMINGS = DATA["timings"]
 
 
 class SwitchStiffnessTest(unittest.TestCase):
+    def test_knockout_variants_preserve_events_and_report_only_actual_blocks(self) -> None:
+        from src.combat.combat_events import PreemptBlockedError
+
+        spec = sim.ScenarioSpec(
+            name="cover",
+            description="",
+            team=("Metsa", "Ruby", "Mitty"),
+            duration=10,
+            timeline=(sim.ScriptedEvent(1, "boss_broken"),),
+        )
+        variants = fi.knockout_variants(spec)
+        self.assertEqual(len(variants), 3)
+        for i, variant in enumerate(variants):
+            with self.subTest(index=i):
+                world = fi.FaultInjectedSimWorld(variant, fi.FaultProfile(), rng=random.Random(42))
+                target = world.combat.chars[i]
+                world.advance(2.0)
+                self.assertTrue(world.combat.state.boss.broken)
+                with self.assertRaises(PreemptBlockedError):
+                    world.combat.switch_to(target)
+                self.assertEqual(world.fault_stats["knockout_blocked"], 1)
+                self.assertEqual(world.fault_stats["switch_stiff_swallowed"], 0)
+                world.advance(4.0)
+                self.assertIs(world.combat.switch_to(target), target)
+                result = {"team": spec.team, "trace": world.trace, "summary": {"duration": world.now}}
+                self.assertEqual(invariants.check_trace_invariants(result), [])
+                world.trace.insert(3, {"t": 2, "kind": "normal", "char": target.char_name})
+                violations = invariants.check_trace_invariants(result)
+                self.assertEqual([v.kind for v in violations], ["knocked_out_action"])
+
+    def test_observed_replacement_stops_combo_and_unreleased_heavy(self) -> None:
+        spec = sim.ScenarioSpec(
+            name="forced_replacement",
+            description="",
+            team=("Ruby", "Mitty", "Starborn"),
+            timeline=(
+                sim.ScriptedEvent(0.1, "external_switch", {"slot": 2}),
+                sim.ScriptedEvent(0.1, "knockout", {"slot": 0}),
+            ),
+        )
+        world = sim.SimWorld(spec)
+        actor = world.combat.chars[0]
+        self.assertFalse(world.do_normal(actor, count=4, interval=0.2))
+        self.assertEqual(world.action_counts[actor.char_name]["normal"], 1)
+        self.assertEqual(world.trace[0]["detail"]["count"], 1)
+        self.assertFalse(world.do_simple(actor, "dodge", 0.1))
+        self.assertIs(world.do_cast_skill(actor, "e", once=True), SkillCastResult.NOT_SENT)
+        world = sim.SimWorld(spec)
+        with patch.object(world.resources, "hold") as release:
+            self.assertFalse(world.do_hold(world.combat.chars[0], duration=1, settle=0.2))
+            release.assert_not_called()
+
+    def test_rapid_reentry_does_not_resume_previous_actions(self) -> None:
+        spec = sim.ScenarioSpec(
+            name="reentry",
+            description="",
+            team=("Ruby", "Mitty", "Starborn"),
+            timeline=(
+                sim.ScriptedEvent(0.1, "external_switch", {"slot": 2}),
+                sim.ScriptedEvent(0.1, "knockout", {"slot": 0}),
+                sim.ScriptedEvent(0.5, "revive", {"slot": 0}),
+                sim.ScriptedEvent(0.6, "external_switch", {"slot": 0}),
+            ),
+        )
+        world = sim.SimWorld(spec)
+        actor = world.combat.chars[0]
+        with patch.object(world.resources, "hold") as release:
+            self.assertFalse(world.do_hold(actor, duration=1, settle=0.2))
+            release.assert_not_called()
+        self.assertTrue(world.do_normal(actor, count=1, interval=0.2))
+        world = sim.SimWorld(spec)
+        self.assertFalse(world.do_normal(world.combat.chars[0], count=3, interval=0.8))
+        self.assertEqual(world.action_counts["Ruby"]["normal"], 1)
+        world = sim.SimWorld(spec)
+        world._switch_stiff_until = 0.8
+        self.assertIs(world.do_cast_skill(world.combat.chars[0], "e", once=True), SkillCastResult.NOT_SENT)
+        self.assertFalse(world.skill_casts["Ruby"])
+
+    def test_knockout_cancels_pending_entry_until_recovery(self) -> None:
+        from src.combat.combat_events import PreemptBlockedError
+
+        for at in (0.0, 0.05, 0.1):
+            with self.subTest(at=at):
+                spec = sim.ScenarioSpec(
+                    name="down",
+                    description="",
+                    team=("Starborn", "Ruby", "Mitty"),
+                    timeline=(
+                        sim.ScriptedEvent(at, "knockout", {"slot": 1}),
+                        sim.ScriptedEvent(2.0, "revive", {"slot": 1}),
+                    ),
+                )
+                world = sim.SimWorld(spec)
+                first, target, _ = world.combat.chars
+                seen = []
+                with self.assertRaises(PreemptBlockedError):
+                    world.combat.switch_to(target, post_action=seen.append)
+                self.assertAlmostEqual(world.now, at)
+                self.assertEqual(world.switch_count, 0)
+                self.assertIs(world.combat.get_current_char(), first)
+                self.assertTrue(world.combat.slot_state(target).knocked_out)
+                self.assertEqual(seen, [])
+                world.advance(2.0 - world.now)
+                self.assertFalse(world.combat.slot_state(target).knocked_out)
+                world.combat.switch_to(target, post_action=seen.append)
+                self.assertEqual(seen, [target])
+                self.assertEqual(world.switch_count, 1)
+
+    def test_knockout_does_not_guess_replacement_or_accept_invalid_switch(self) -> None:
+        for events in (
+            (sim.ScriptedEvent(0, "knockout", {"slot": 0}),),
+            (sim.ScriptedEvent(0, "revive", {"slot": -1}),),
+            (sim.ScriptedEvent(0, "external_switch", {"slot": -1}),),
+            (sim.ScriptedEvent(0, "external_switch", {"slot": 2}),),
+            (sim.ScriptedEvent(0, "knockout", {"slot": 1}), sim.ScriptedEvent(1, "external_switch", {"slot": 1})),
+        ):
+            with self.subTest(events=events), self.assertRaises(ValueError):
+                sim.SimWorld(
+                    sim.ScenarioSpec(name="bad", description="", team=("Starborn", "Peipei"), timeline=events)
+                ).advance(2)
+
+    def test_repeated_observation_of_current_slot_does_not_restart_confirmation(self) -> None:
+        spec = sim.ScenarioSpec(
+            name="unchanged",
+            description="",
+            team=("Starborn", "Morwyn", "Mitty"),
+            timeline=(sim.ScriptedEvent(0.06, "external_switch", {"slot": 0}),),
+        )
+        world = sim.SimWorld(spec)
+        world.combat.switch_to(world.combat.chars[1])
+        self.assertAlmostEqual(world.now, spec.switch_duration)
+        self.assertEqual(world.switch_count, 1)
+
+    def test_external_reentry_at_confirmation_invalidates_pending_switch(self) -> None:
+        spec = sim.ScenarioSpec(
+            name="reentry_at_confirmation",
+            description="",
+            team=("Starborn", "Morwyn", "Mitty"),
+            switch_duration=0.25,
+            timeline=(
+                sim.ScriptedEvent(0.25, "external_switch", {"slot": 2}),
+                sim.ScriptedEvent(0.25, "external_switch", {"slot": 0}),
+            ),
+        )
+        for abort in (True, False):
+            with self.subTest(abort=abort):
+                world = sim.SimWorld(spec)
+                first, target, _ = world.combat.chars
+                seen = []
+                actual = world.combat.switch_to(target, post_action=seen.append, abort_on_unexpected_switch=abort)
+                self.assertIs(actual, first if abort else target)
+                self.assertEqual(seen, [] if abort else [target])
+                self.assertAlmostEqual(world.now, 0.25 if abort else 0.50)
+                self.assertEqual(world.switch_count, 0 if abort else 1)
+
+    def test_external_change_interrupts_empty_visit_but_stays_in_rotation(self) -> None:
+        spec = sim.ScenarioSpec(
+            name="interrupted_visit",
+            description="",
+            team=("Starborn", "Ruby", "Mitty"),
+            timeline=(
+                sim.ScriptedEvent(0.2, "external_switch", {"slot": 2}),
+                sim.ScriptedEvent(0.2, "knockout", {"slot": 1}),
+                sim.ScriptedEvent(0.3, "external_switch", {"slot": 2}),
+            ),
+        )
+        world = sim.SimWorld(spec)
+        first, second, third = world.combat.chars
+        world.combat.switch_to(second)
+        world.advance(1.5)
+        world.combat.switch_to(first)
+        self.assertEqual(extract_empty_visits(world.trace), [])
+        self.assertEqual(world.rotation_chars, ["Starborn", "Ruby", "Mitty", "Starborn"])
+        self.assertEqual(world.switch_count, 2)
+        world.combat.switch_to(third)
+        self.assertEqual([entry["char"] for entry in extract_empty_visits(world.trace)], ["Starborn"])
+        invalid = {"t": world.now, "kind": "world", "char": "*", "detail": {"event": "external_switch", "slot": 1}}
+        result = {"team": spec.team, "trace": [*world.trace, invalid], "summary": {"duration": world.now}}
+        self.assertEqual([v.kind for v in invariants.check_trace_invariants(result)], ["knocked_out_action"])
+
+    def test_already_active_and_external_target_do_not_duplicate_entry(self) -> None:
+        spec = sim.ScenarioSpec(
+            name="external_target",
+            description="",
+            team=("Starborn", "MinamotoChiyo", "Abby"),
+            timeline=(sim.ScriptedEvent(0.06, "external_switch", {"slot": 1}),),
+            switch_duration=0.25,
+        )
+        world = sim.SimWorld(spec)
+        first, target, _ = world.combat.chars
+        seen = []
+        with patch.object(world.resources, "switch", wraps=world.resources.switch) as settle:
+            world.combat.switch_to(first, post_action=seen.append)
+            self.assertEqual(world.now, 0)
+            self.assertIs(world.combat.switch_to(target, post_action=seen.append), target)
+            settle.assert_called_once_with(first.char_name, target.char_name)
+        self.assertEqual(seen, [first, target])
+        self.assertAlmostEqual(world.now, 0.06)
+        self.assertEqual(world.switch_count, 0)
+
+    def test_unexpected_slot_during_switch_respects_caller_and_observed_owner(self) -> None:
+        spec = sim.ScenarioSpec(
+            name="interrupted",
+            description="",
+            team=("Shalle", "Luruka", "Abby"),
+            timeline=(sim.ScriptedEvent(0.08, "external_switch", {"slot": 2}),),
+            switch_duration=0.25,
+        )
+        for abort in (True, False):
+            with self.subTest(abort=abort):
+                world = sim.SimWorld(spec)
+                _, target, other = world.combat.chars
+                seen = []
+                result = world.combat.switch_to(target, post_action=seen.append, abort_on_unexpected_switch=abort)
+                self.assertIs(result, other if abort else target)
+                self.assertEqual(seen, [] if abort else [target])
+                self.assertAlmostEqual(world.now, 0.08 if abort else 0.33)
+                self.assertEqual(world.switch_count, 0 if abort else 1)
+                if not abort:
+                    self.assertEqual(world.trace[-1]["detail"]["from"], other.char_name)
+
+    def test_target_blocked_before_confirmation_waits_and_rechecks(self) -> None:
+        spec = sim.ScenarioSpec(
+            name="blocked",
+            description="",
+            team=("Peipei", "Luruka", "Starborn"),
+            timeline=(
+                sim.ScriptedEvent(0.05, "block_switch", {"slot": 1, "duration": 0.5}),
+                sim.ScriptedEvent(0.25, "block_switch", {"slot": 1, "duration": 0.6}),
+            ),
+        )
+        world = sim.SimWorld(spec)
+        world.combat.switch_to(world.combat.chars[1])
+        self.assertAlmostEqual(world.now, 0.95)
+        self.assertEqual(world.switch_count, 1)
+        self.assertAlmostEqual(world.field_time["Peipei"], 0.95)
+
+    def test_switch_losses_delay_confirmation_without_double_settlement(self) -> None:
+        spec = sim.ScenarioSpec(name="lost", description="", team=("Mitty", "Ruby", "Starborn"))
+        profile = fi.FaultProfile(switch_swallow_prob=0.5, jitter_vision_prob=0)
+        rng = random.Random(1)
+        world = fi.FaultInjectedSimWorld(spec, profile, rng=rng)
+        target = world.combat.chars[1]
+        seen = []
+        with patch.object(rng, "random", side_effect=[0.1, 0.2, 0.8]):
+            world.combat.switch_to(target, post_action=seen.append)
+        self.assertEqual(world.fault_stats["switch_swallowed"], 2)
+        self.assertEqual(world.switch_count, 1)
+        self.assertAlmostEqual(world.now, 2 * world.combat.switch_key_interval + spec.switch_duration)
+        self.assertEqual(seen, [target])
+
+    def test_permanent_switch_loss_times_out_and_preserves_diagnostics(self) -> None:
+        from src.combat.combat import SwitchTimeoutException
+
+        spec = sim.build_scenarios()[0]
+        profile = fi.FaultProfile(switch_swallow_prob=1)
+        world = fi.FaultInjectedSimWorld(spec, profile, rng=random.Random(9))
+        world.combat.switch_key_interval = 0
+        first, target, _ = world.combat.chars
+        seen = []
+        with self.assertRaises(SwitchTimeoutException):
+            world.combat.switch_to(target, post_action=seen.append)
+        self.assertAlmostEqual(world.now, world.combat.switch_char_time_out)
+        self.assertIs(world.combat.get_current_char(), first)
+        self.assertEqual(world.switch_count, 0)
+        self.assertEqual(seen, [])
+        self.assertEqual(world.trace[-1]["kind"], "switch_timeout")
+        report = fi.run_monte_carlo(spec, profile, runs=1)
+        self.assertIn("SwitchTimeoutException", report["errors"][0])
+        self.assertGreater(report["fault_stats"]["switch_swallowed"], 0)
+
     def test_replay_data_contains_timings_and_switch_frames(self) -> None:
         self.assertAlmostEqual(TIMINGS["switch_state"], 0.4, places=3)
         self.assertAlmostEqual(TIMINGS["enter_dash"], 0.25, places=3)

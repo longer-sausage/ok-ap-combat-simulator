@@ -24,12 +24,21 @@ uv run --locked ap-sim bench --suite base --compare-zip reports/scheduler.zip
 ```json
 {
   "panels": {
-    "Shalle": {"atk": 1000, "crit": 0.5, "crit_bonus": 1, "level": 10, "bonus": 0.2, "penetration": 0.1},
+    "Shalle": {"atk": 1000, "crit": 0.5, "crit_bonus": 1, "level": 10, "bonus": 0.2, "penetration": 0.1, "frame_limited_normals": true},
     "Luruka": {"base_hp": 16000}
   },
-  "target": {"defense_ratio": 1, "resistance": 0.1, "broken_multiplier": 1, "unit": 0, "collision": 0}
+  "target": {
+    "defense_ratio": 1, "resistance": 0.1, "broken_multiplier": 1, "unit": 0, "collision": 0,
+    "element_multipliers": {"风": 1.2, "雷": 0.85}
+  }
 }
 ```
+
+`target.element_multipliers` 可选，按每一段实际伤害的属性指定目标承伤倍率。键为雷、暗、水、冰、木、风、光、地、火，值为非负有限数。示例中风伤乘 1.2，雷伤乘 0.85，未列属性乘 1。超限按实际消耗的属性结算，真实伤害不受影响。倍率独立于 `unit` 和 `collision` 的弱点系数，需自行给出合并后的属性倍率，避免重复计入克制。可从 `hits[].factors.element` 复核。
+
+对比连点节奏时，可在角色面板开启 `frame_limited_normals`。每次有效普攻后，下一击至少要等该段的 `step_secs` 与面板 `interval` 中较长的一项。过早的输入照常占用时间，但不推进连段、伤害、能量或资源。换人后重新计算。默认关闭，缺少分段数据时只用 `interval`。这是保守估算，未模拟特殊连击、提前取消或动作加速对可命中时间的影响。
+
+在 `dynamic_boss_break` 场景，可用角色面板的 `stagger_multiplier` 比较不同装备的削韧效率。默认值为 1，设为 1.15 表示该角色的有效普攻、重击和技能各多累计 15% 的架势伤害。奇波技能按施放者计算，切人时退场技和入场技各用对应角色的倍率。破防期间不累积下一次破防进度。倍率须为非负有限数，0 可模拟没有削韧贡献的角色。此项直接作用于模拟器的基础削韧估值，未代入实际装备叠加公式，也不直接改变伤害数值或脚本指定的破防事件。
 
 ## 结算约定
 

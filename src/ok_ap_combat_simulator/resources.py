@@ -3,7 +3,7 @@
 from collections import Counter, defaultdict
 
 from .damage import Settlement
-from .game_data import KINDS, current_data, skills, timings
+from .game_data import KINDS, current_data, skill_frame, skills, timings
 
 
 def _e_cooldown(name: str) -> float:
@@ -37,9 +37,9 @@ class Resources:
         self.stagger = 0.0
         self.dynamic_breaks = 0
 
-    def add_stagger(self, amount: float) -> None:
+    def add_stagger(self, name: str, amount: float) -> None:
         if getattr(self.spec, "dynamic_boss_break", False) and not self.damage.broken and amount > 0:
-            self.stagger += amount
+            self.stagger += amount * self.damage.panels[name].stagger_multiplier
 
     def advance(self, now):
         bonus = max(0, min(now, self.until["mitty"]) - self.now)
@@ -113,7 +113,7 @@ class Resources:
             self.spent.clear()
             self._trigger(old if key == "exit" else None, new if key == "entry" else None)
             self.damage.switch(name, key)
-            self.add_stagger(10.0)
+            self.add_stagger(name, 10.0)
             self.damage.sync_states()
         return triggered
 
@@ -153,7 +153,7 @@ class Resources:
         if key == "q":
             if getattr(self.spec, "real_energy_sharing", False):
                 self.gain_team(name, 8.0, share=float(timings().get("pet_share_energy_percent", 1.0)))
-            self.add_stagger(8.0)
+            self.add_stagger(name, 8.0)
             return
         e = key == "e"
         if e:
@@ -170,10 +170,10 @@ class Resources:
                 self.gain_team(name, max(6.0, self.spec.energy_per_hit))
             else:
                 self.gain(name, self.spec.energy_per_hit)
-            self.add_stagger(14.0)
+            self.add_stagger(name, 14.0)
         else:
             self.energy[name] = 0
-            self.add_stagger(22.0)
+            self.add_stagger(name, 22.0)
 
         if name == "MinamotoChiyo":
             self.fire = min(6, self.fire + (3 if e else 4))
@@ -290,13 +290,18 @@ class Resources:
         if not self.active(key):
             self.gain_team(name, self.spec.energy_per_hit)
             self.until[key] = self.now + 0.3
-        self.add_stagger(2.5)
+        self.add_stagger(name, 2.5)
 
     def normal(self, name):
         if self.now + 1e-9 < self.next_normal:
             self.damage.dropped[name] += 1
             return
-        self.next_normal = self.now + self.damage.panels[name].interval
+        panel = self.damage.panels[name]
+        interval = panel.interval
+        if panel.frame_limited_normals and (steps := skill_frame(name, "normal").get("step_secs")):
+            # 只限制下一次可计入的命中，不替调度器等待。过早的输入仍消耗时间。
+            interval = max(interval, steps[self.combo % len(steps)])
+        self.next_normal = self.now + interval
         self.spent.clear()
         ghost = self.stats["ghost"]
         chase = self.active("chase")
@@ -372,7 +377,7 @@ class Resources:
 
     def _hold(self, name, duration):
         self.gain_team(name, self.spec.energy_per_hit)
-        self.add_stagger(8.0)
+        self.add_stagger(name, 8.0)
         if name == "MinamotoChiyo":
             self.fire = min(6, self.fire + 3)
         elif name == "Ruby":

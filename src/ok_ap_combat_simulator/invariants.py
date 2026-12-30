@@ -6,6 +6,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from .trace import ACTION_KINDS
+
 
 @dataclass(frozen=True)
 class InvariantViolation:
@@ -188,8 +190,28 @@ def check_trace_invariants(result: dict[str, Any]) -> list[InvariantViolation]:
     trace = result.get("trace", ())
     duration = float(result.get("summary", {}).get("duration", 0.0))
 
+    team = result.get("team", ())
+    knocked_out: set[str] = set()
     prev_t = -1.0
     for idx, entry in enumerate(trace):
+        kind = entry.get("kind")
+        detail = entry.get("detail", {})
+        if kind == "world" and detail.get("event") in ("knockout", "revive"):
+            name = team[detail["slot"]]
+            if detail["event"] == "knockout":
+                knocked_out.add(name)
+            else:
+                knocked_out.discard(name)
+        external = kind == "world" and detail.get("event") == "external_switch"
+        if knocked_out and (
+            (entry.get("char") in knocked_out and (kind == "switch" or kind in ACTION_KINDS))
+            or (external and team[detail["slot"]] in knocked_out)
+        ):
+            violations.append(
+                InvariantViolation(
+                    "knocked_out_action", f"倒地期间角色入场或出招: {entry}", {"idx": idx, "entry": entry}
+                )
+            )
         t = float(entry.get("t", 0.0))
         if t + 1e-9 < prev_t:
             violations.append(

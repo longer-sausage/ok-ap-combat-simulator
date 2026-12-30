@@ -48,7 +48,19 @@ uv run --locked ap-sim bench --suite all --compare reports/before.json --max-reg
 
 # 固定随机种子模拟吞键、冷却确认延迟和视觉抖动
 uv run --locked ap-sim faults --suite base --runs 10 --seed 42
+
+# 在多种配队下，额外模拟每次切人按键有 30% 概率被吞
+uv run --locked ap-sim faults --suite matrix --runs 3 --seed 42 --switch-swallow 0.30
+
+# 让每个槽位依次倒地、恢复，每种配队和倒地槽位组合各跑一场
+uv run --locked ap-sim faults --suite matrix --knockout --runs 1 --seed 42
 ```
+
+`--knockout` 保留原场景的破防和闪光事件。在仿真时长的 20% 处，下一名队员接替出战，指定槽位倒地，在 60% 处恢复。报告中的 `knockout_blocked` 统计切人时目标已倒地而被拦下的请求，包含确认途中才倒地的情况。若多次请求同一倒地队员，请检查调度器筛选逻辑。
+
+倒地和恢复由时间轴指定。模拟器会阻止已倒地的角色入场，是否提前跳过该角色取决于当前加载的 OK-AP 调度器。对比两个版本时，保持配队、种子和事件时序一致，分别检查 `knockout_blocked`、轨迹违规和异常数。常规场景另用 `bench --suite all --compare` 核对每支队伍的输出、空切和空转。模拟结果无法预测实机的受击、治疗或通关概率。
+
+`--switch-swallow` 默认为 0，取值范围为 0 到 1。切人途中出现外部换人或目标临时不可切时，模拟器会重新核对当前角色和目标。按键被吞会按间隔重试，只有实际换人时才结算入场效果。超过切人时限的试验会报告异常并保留吞键次数。报告中的 `switch_swallowed` 表示被吞的切人按键数，`switch_stiff_swallowed` 表示入场僵直期间被吞的动作数。
 
 `replay`、`bench` 和 `faults` 接受 `--scheduler` 或 `AP_SCHEDULER`，默认加载 `src.combat.default_scheduler`。可以传入模块名、`模块名:类名`、目录或 ZIP。目录和 ZIP 支持相对导入，调度器需提供 `step()` 或 `step(frame=...)`。`bench --compare-target` 和 `--compare-zip` 在有超时限制的子进程中执行对比目标。所有调度器都能执行 Python 代码，请仅加载可信来源。
 
@@ -65,6 +77,18 @@ with load_scheduler("src.combat.default_scheduler") as scheduler:
 ```
 
 每个 `SimWorld` 独立管理战斗状态和时钟。同一个 `LoadedScheduler` 可以用于多次仿真。Python 接口默认使用内置调度器，切换时显式传入 `scheduler`。`AP_SCHEDULER` 只影响命令行。用 `with` 加载外部目录或 ZIP 时，退出上下文会清理临时模块和解压文件。
+
+可以用 `ScenarioSpec.timeline` 回放队员倒地和恢复。槽位从 0 开始。出战角色倒地时，先用同一时刻的 `external_switch` 指定画面中实际接替的队员。切人过程中若目标倒地，模拟器立即中断这次切换，不结算入场。恢复后仍由调度器决定是否切回。`rotation` 记录实际出场顺序，`switches` 仅统计调度器完成的切换。系统换人打断的回合和被动接替的回合均不计入空切。以下时间和槽位仅作示例。
+
+```python
+from ok_ap_combat_simulator import ScriptedEvent
+
+timeline = (
+    ScriptedEvent(8.0, "external_switch", {"slot": 1}),
+    ScriptedEvent(8.0, "knockout", {"slot": 0}),
+    ScriptedEvent(20.0, "revive", {"slot": 0}),
+)
+```
 
 ## 运行时缓存
 

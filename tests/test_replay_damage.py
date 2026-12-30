@@ -27,6 +27,23 @@ class DamageTest(unittest.TestCase):
         self.assertEqual(skills("Shalle")["r"]["levels"]["10"][0], 2926)
         self.assertEqual(skills("Shalle")["e"]["cd"], 16)
 
+    def test_target_element_multipliers_follow_hit_not_character(self):
+        d = resource("Morwyn", target={"element_multipliers": {"风": 1.2, "雷": 0.5, "光": 0}}).damage
+        for element in ("风", "雷", "水", "光"):
+            d.hit("Morwyn", "normal", element, 100)
+        d.hit("Morwyn", "normal", "风", 100, kind="true")
+        d.hit("Morwyn", "normal", "雷", 100, kind="overload")
+        self.assertEqual([h["amount"] for h in d.hits], [120, 50, 100, 0, 100, 60])
+        self.assertNotIn("element", d.hits[2]["factors"])
+        self.assertNotIn("element", d.hits[4]["factors"])
+        self.assertEqual(d.hits[1]["factors"]["element"], 0.5)
+        self.assertEqual(resource("Morwyn").damage.target.element_multipliers, {})
+
+    def test_invalid_element_multipliers(self):
+        for value in (None, [], {"未知": 1}, {"冰": -1}, {"火": float("nan")}, {"光": True}, {"暗": "1.15"}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                Target(element_multipliers=value)
+
     def test_refresh_expiry(self):
         r = resource("Shalle")
         d = r.damage
@@ -38,6 +55,81 @@ class DamageTest(unittest.TestCase):
         d.hit("Shalle", "r", "光", 100)
         self.assertEqual([h["amount"] for h in d.hits], [125, 100])
         self.assertEqual(d.report()["coverage"]["test"]["seconds"], 8)
+
+    def test_frame_limited_normals_do_not_advance_combo_on_dropped_inputs(self):
+        from ok_ap_combat_simulator.game_data import skill_frame
+
+        name = "Abby"
+        first, second, *_ = skill_frame(name, "normal")["step_secs"]
+        r = resource(name, "Starborn", panels={name: {"interval": 0.05, "frame_limited_normals": True}})
+        r.normal(name)
+        r.advance(first - 0.01)
+        r.normal(name)
+        self.assertEqual((r.combo, len(r.damage.hits), r.damage.dropped[name]), (1, 1, 1))
+        r.advance(first)
+        r.normal(name)
+        self.assertEqual(r.combo, 2)
+        self.assertAlmostEqual(r.next_normal, first + second)
+        r.switch(name, "Starborn")
+        r.normal("Starborn")
+        self.assertEqual(r.combo, 1)
+        self.assertAlmostEqual(r.next_normal, r.now + 0.2)
+
+    def test_frame_limit_keeps_slower_panel_and_requires_boolean(self):
+        r = resource("Abby", panels={"Abby": {"interval": 2, "frame_limited_normals": True}})
+        r.normal("Abby")
+        self.assertEqual(r.next_normal, 2)
+        with self.assertRaises(ValueError):
+            Panel(frame_limited_normals="yes")
+
+    def test_stagger_multiplier_follows_owner_and_only_counts_accepted_attacks(self):
+        r = resource("Abby", "Starborn", dynamic_boss_break=True, panels={"Abby": {"stagger_multiplier": 1.5}})
+        r.normal("Abby")
+        r.normal("Abby")
+        r.hold("Abby", 1.4)
+        for key in "qer":
+            r.cast("Abby", key)
+        self.assertEqual(r.stagger, (2.5 + 8 + 8 + 14 + 22) * 1.5)
+        before = r.stagger
+        r.normal("Starborn")  # 同一时刻仍处于普攻间隔中。
+        self.assertEqual(r.stagger, before)
+        r.cast("Starborn", "e")
+        self.assertEqual(r.stagger, before + 14)
+        self.assertEqual(r.damage.report()["panels"]["Abby"]["stagger_multiplier"], 1.5)
+        self.assertNotIn("stagger_multiplier", r.damage.report()["panels"]["Starborn"])
+
+    def test_dynamic_stagger_switch_uses_both_skill_owners(self):
+        r = resource(
+            "Starborn",
+            "Abby",
+            dynamic_boss_break=True,
+            panels={"Starborn": {"stagger_multiplier": 0}, "Abby": {"stagger_multiplier": 2}},
+        )
+        self.assertEqual(r.switch("Starborn", "Abby"), {"exit": True, "entry": True})
+        self.assertEqual(r.stagger, 20)
+        r.switch("Abby", "Starborn")
+        self.assertEqual(r.stagger, 20)
+
+    def test_stagger_multiplier_respects_break_and_validation(self):
+        for bad in (True, -1, float("inf"), float("nan"), "1.2", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                Panel(stagger_multiplier=bad)
+        for options in ({}, {"dynamic_boss_break": True, "initial_boss_broken": True}):
+            r = resource("Abby", panels={"Abby": {"stagger_multiplier": 2}}, **options)
+            r.normal("Abby")
+            self.assertEqual(r.stagger, 0)
+
+    def test_optional_inputs_only_appear_in_reports_when_enabled(self):
+        report = resource(
+            "Abby",
+            "Starborn",
+            panels={"Abby": {"frame_limited_normals": True}},
+            target={"element_multipliers": {"冰": 0.8}},
+        ).damage.report()
+        self.assertTrue(report["panels"]["Abby"]["frame_limited_normals"])
+        self.assertNotIn("frame_limited_normals", report["panels"]["Starborn"])
+        self.assertEqual(report["target"]["element_multipliers"], {"冰": 0.8})
+        self.assertNotIn("element_multipliers", resource("Starborn").damage.report()["target"])
 
     def test_break_only_and_overload(self):
         r = resource("Abby", target={"overload_pct": 100}, initial_marks={"water": 2})

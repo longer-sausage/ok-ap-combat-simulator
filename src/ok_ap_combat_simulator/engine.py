@@ -32,6 +32,7 @@ class SimWorld:
         self.action_counts: dict[str, Counter[str]] = defaultdict(Counter)
         self.skill_casts: dict[str, Counter[str]] = defaultdict(Counter)
         self.switch_count: int = 0
+        self._field_epoch = 0
         self.switch_stiff_swallows: int = 0
         self.rotation_chars: list[str] = []
         self._last_phase: str = ""
@@ -111,6 +112,10 @@ class SimWorld:
         while self._timeline_idx < len(self._timeline) and self._timeline[self._timeline_idx].at <= self.now + 1e-9:
             ev = self._timeline[self._timeline_idx]
             self._timeline_idx += 1
+            if ev.kind in ("external_switch", "knockout", "revive", "block_switch"):
+                slot = int(ev.payload["slot"])
+                if not 0 <= slot < len(self.combat.chars):
+                    raise ValueError(f"无效角色槽位: {slot}")
             if ev.kind == "boss_broken":
                 self.resources.damage.boss(True)
                 was = self.combat.state.boss.broken
@@ -133,15 +138,21 @@ class SimWorld:
                 if ev.payload.get("preempt", True):
                     self._pending_flash_preempt = color
             elif ev.kind == "external_switch":
-                target = self.combat.chars[int(ev.payload["slot"])]
+                target = self.combat.chars[slot]
+                if self._knocked_out(target):
+                    raise ValueError(f"外部切人目标已倒地: {target.char_name}")
                 previous = self._cur_char()
                 if previous is not target:
-                    self.combat.state.set_current(target.index, self.now)
-                    self.resources.switch(previous.char_name, target.char_name)
+                    self._change_slot(previous, target)
                     self._record("world", {"event": ev.kind, "slot": target.index}, char_override="*")
                     self._sync_vision_snapshots()
+            elif ev.kind in ("knockout", "revive"):
+                # 时间轴描述实机观测。前台角色倒地时，由 external_switch 明确接替者。
+                if ev.kind == "knockout" and slot == self.combat.state.current_index:
+                    raise ValueError("出战角色倒地时，请在同一时刻先用 external_switch 指定接替者")
+                self.combat.state.slots[slot].knocked_out = ev.kind == "knockout"
+                self._record("world", {"event": ev.kind, "slot": slot}, char_override="*")
             elif ev.kind == "block_switch":
-                slot = int(ev.payload["slot"])
                 until = self.now + float(ev.payload["duration"])
                 self._forced_blocked_slots[slot] = max(self._forced_blocked_slots.get(slot, 0.0), until)
                 self._record(
@@ -241,6 +252,12 @@ class SimWorld:
         ready_at = self._skill_ready_at.get((char.index, key), -1.0)
         return self.now >= ready_at - 1e-9
 
+    def _advance_on_field(self, dt: float) -> bool:
+        """同一动作内即使原角色重新上场，之前的蓄力、连击和预输入也已中断。"""
+        epoch = self._field_epoch
+        self.advance(dt)
+        return self._field_epoch == epoch
+
     def _handle_switch_stiffness(
         self,
         char: BaseChar,
@@ -248,22 +265,21 @@ class SimWorld:
         detail: dict[str, Any] | None = None,
     ) -> bool:
         """处理切人后僵直窗口：按 wait / pre_input / swallow 模式推进或吞键。"""
+        if char is not self._cur_char():
+            return False
         rem = self._switch_stiff_until - self.now
         if rem <= 1e-9:
             return True
         mode = self.spec.switch_stiffness_mode
-        if mode == "wait":
-            self.advance(rem)
-            self.check_flash_interrupt()
-            return True
+        wait = mode == "wait"
         if mode == "pre_input":
             from .game_data import timings
 
-            pre_window = float(timings().get("pre_input", 0.35))
-            if rem <= pre_window + 1e-9:
-                self.advance(rem)
-                self.check_flash_interrupt()
-                return True
+            wait = rem <= float(timings().get("pre_input", 0.35)) + 1e-9
+        if wait:
+            uninterrupted = self._advance_on_field(rem)
+            self.check_flash_interrupt()
+            return uninterrupted
         # swallow 模式，或 pre_input 窗口尚未打开时吞掉本次输入
         self.switch_stiff_swallows += 1
         payload: dict[str, Any] = {"action": action_kind, "remaining": round(rem, 3)}
@@ -352,12 +368,8 @@ class SimWorld:
         step_dt = interval if interval is not None else 0.22
         if step_dt == 0:
             step_dt = char.ATTACK_DOWN_TIME if down_time is None else down_time
-        self.action_counts[char.char_name]["normal"] += count
-        self._record(
-            "normal",
-            {"count": count, **({"interval": round(interval, 3)} if interval is not None else {})},
-            char_override=char.char_name,
-        )
+        detail = {"count": 0, **({"interval": round(interval, 3)} if interval is not None else {})}
+        self._record("normal", detail, char_override=char.char_name)
         from .game_data import skill_frame
 
         step_secs = (
@@ -366,11 +378,14 @@ class SimWorld:
             else None
         )
         for _ in range(count):
+            detail["count"] += 1
+            self.action_counts[char.char_name]["normal"] += 1
             seg_idx = self.resources.combo
             self.resources.normal(char.char_name)
             self._check_dynamic_break()
             dt = step_secs[seg_idx % len(step_secs)] if step_secs else step_dt
-            self.advance(dt)
+            if not self._advance_on_field(dt):
+                return False
         self.check_flash_interrupt()
         return True
 
@@ -384,7 +399,8 @@ class SimWorld:
             {"duration": round(duration, 3), "settle": round(settle, 3)},
             char_override=char.char_name,
         )
-        self.advance(duration)
+        if not self._advance_on_field(duration):
+            return False
         before = self.resources.stats.copy()
         self.resources.hold(char.char_name, duration)
         for outcome in self.resources.stats - before:
@@ -395,6 +411,8 @@ class SimWorld:
 
     def do_simple(self, char: BaseChar, kind: str, dt: float) -> bool:
         self.check_flash_interrupt()
+        if char is not self._cur_char():
+            return False
         self.action_counts[char.char_name][kind] += 1
         self._record(kind, {}, char_override=char.char_name)
         self.advance(dt)
@@ -407,6 +425,26 @@ class SimWorld:
         cooldown = self.combat.switch_cd - (self.now - last) if last >= 0 else 0.0
         return max(0.0, blocked, global_lock, cooldown)
 
+    def _knocked_out(self, char: BaseChar) -> bool:
+        # 较早的 OK-AP 版本在首条倒地事件前没有这个字段。
+        return getattr(self.combat.slot_state(char), "knocked_out", False)
+
+    def _switch_input_lost(self, target: BaseChar) -> bool:
+        return False
+
+    def _advance_switch(self, until: float, target: BaseChar) -> None:
+        """停在可能改变出战者或目标可用性的第一条事件上，交给切人循环复核。"""
+        for i in range(self._timeline_idx, len(self._timeline)):
+            event = self._timeline[i]
+            if event.at >= until:
+                break
+            if (event.kind == "external_switch" and int(event.payload["slot"]) != self._cur_char().index) or (
+                event.kind in ("block_switch", "knockout") and int(event.payload["slot"]) == target.index
+            ):
+                until = event.at
+                break
+        self.advance(until - self.now)
+
     def do_switch(
         self,
         target: BaseChar,
@@ -414,17 +452,65 @@ class SimWorld:
         post_action=None,
         abort_on_unexpected_switch: bool = False,
     ) -> BaseChar:
-        prev = self._cur_char()
-        # 若全局切人锁尚未结束，先等待至锁解开后再完成切人确认。
-        lock_rem = self._switch_global_lock_until - self.now
-        if lock_rem > 1e-9:
-            self.advance(lock_rem)
-        self.advance(self.spec.switch_duration)
+        from src.combat.combat import SwitchTimeoutException
+        from src.combat.combat_events import PreemptBlockedError
+
+        initial_epoch = self._field_epoch
+        deadline = self.now + self.combat.switch_char_time_out
+        self._fire_due_timeline_events()
+        while True:
+            prev = self._cur_char()
+            if prev is target:
+                if post_action is not None:
+                    post_action(target)
+                return target
+            if abort_on_unexpected_switch and self._field_epoch != initial_epoch:
+                return prev
+            if self._knocked_out(target):
+                self._record("switch_blocked", {"to": target.char_name, "reason": "knockout"})
+                raise PreemptBlockedError(f"Cannot switch to knocked-out {target.char_name}")
+            if self.now >= deadline - 1e-9:
+                self._record("switch_timeout", {"to": target.char_name})
+                raise SwitchTimeoutException(f"failed switch chars {prev} -> {target}")
+            available = max(self._switch_global_lock_until, self._forced_blocked_slots.get(target.index, -1.0))
+            if available > self.now + 1e-9:
+                self._advance_switch(min(available, deadline), target)
+                continue
+            if self._switch_input_lost(target):
+                self._record("switch_swallowed", {"to": target.char_name})
+                # 即使外部调度器把按键间隔设为零，仍需等到下一帧才能复核。
+                retry = max(self.combat.switch_key_interval, 1 / 60)
+                self._advance_switch(min(self.now + retry, deadline), target)
+                continue
+            # 同一时刻可记录多次换人。原角色重新入场也不能沿用上次按键的确认。
+            sent_epoch = self._field_epoch
+            confirm_at = self.now + self.spec.switch_duration
+            self._advance_switch(min(confirm_at, deadline), target)
+            if self._field_epoch != sent_epoch or self.now < confirm_at - 1e-9 or self._knocked_out(target):
+                continue
+            if self._forced_blocked_slots.get(target.index, -1.0) <= self.now + 1e-9:
+                break
         # 还原真实 Combat.switch_to 在确认目标前仍触发帧回调/事件处理的行为。
         if hasattr(self.scheduler, "process_events") and bool(self.combat.state.events):
             self.scheduler.process_events()
+        stiffness = self._change_slot(prev, target)
+        self.switch_count += 1
+        if post_action is not None:
+            post_action(target)
+        detail: dict[str, Any] = {"from": prev.char_name, "to": target.char_name, "phase": self._cur_phase()}
+        if stiffness > 1e-9:
+            detail["stiffness"] = round(stiffness, 3)
+        self._record("switch", detail, char_override=target.char_name)
+        self._sync_vision_snapshots()
+        return target
+
+    def _change_slot(self, prev: BaseChar, target: BaseChar) -> float:
         self.combat.state.set_current(target.index, self.now)
+        self._field_epoch += 1
+        self.rotation_chars.append(target.char_name)
+        self.combat.state.timers.clear_prefix(("action", prev.index))
         self.combat.state.events.drop_source(prev.index)
+        self.combat.state.pending_preempt = None
         triggered = self.resources.switch(prev.char_name, target.char_name)
         stiffness = max(0.0, self.spec.switch_stiffness)
         if self.spec.use_entry_cancel_frames and triggered.get("entry"):
@@ -437,20 +523,7 @@ class SimWorld:
         self._switch_global_lock_until = (
             (self.now + self.spec.switch_global_lock) if self.spec.switch_global_lock > 1e-9 else -1.0
         )
-        self.switch_count += 1
-        self.rotation_chars.append(target.char_name)
-        if post_action is not None:
-            post_action(target)
-        detail: dict[str, Any] = {"from": prev.char_name, "to": target.char_name, "phase": self._cur_phase()}
-        if stiffness > 1e-9:
-            detail["stiffness"] = round(stiffness, 3)
-        self._record(
-            "switch",
-            detail,
-            char_override=target.char_name,
-        )
-        self._sync_vision_snapshots()
-        return target
+        return stiffness
 
     def step(self) -> None:
         """Run one visible frame, including schedulers with no frame argument."""

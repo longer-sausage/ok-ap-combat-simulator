@@ -11,7 +11,7 @@ class ScriptedEvent:
     """时间轴上预设的外部战斗环境变化。"""
 
     at: float
-    kind: str  # "boss_broken" | "boss_recover" | "marks" | "flash_yellow" | "flash_red" | "block_switch" | "external_switch"
+    kind: str  # boss_broken / boss_recover / marks / flash_yellow / flash_red / block_switch / external_switch / knockout / revive
     payload: dict[str, Any] = field(default_factory=dict)
 
 

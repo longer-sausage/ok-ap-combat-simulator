@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import invariants
 from .engine import SimWorld
-from .scenarios import ScenarioSpec
+from .scenarios import ScenarioSpec, ScriptedEvent
 from .scheduler_loader import LoadedScheduler, load_scheduler
 
 if TYPE_CHECKING:
@@ -34,6 +34,7 @@ class FaultProfile:
     switch_global_lock: float = 0.0
     use_entry_cancel_frames: bool = False
     exit_buff_delay: bool = False
+    switch_swallow_prob: float = 0.0
 
     def __post_init__(self) -> None:
         probabilities = (
@@ -42,9 +43,30 @@ class FaultProfile:
             self.jitter_vision_prob,
             self.attack_fail_prob,
             self.mid_switch_event_prob,
+            self.switch_swallow_prob,
         )
         if any(not 0 <= value <= 1 for value in probabilities):
             raise ValueError("故障概率必须在 0 到 1 之间")
+
+
+def knockout_variants(spec: ScenarioSpec) -> list[ScenarioSpec]:
+    """每名队员分别倒地一次。保留原有破防、闪光等事件，恢复后继续调度。"""
+    if len(spec.team) < 2:
+        raise ValueError("倒地回放至少需要两名队员")
+    down = spec.duration * 0.2
+    return [
+        replace(
+            spec,
+            name=f"{spec.name}__ko_{index}",
+            timeline=(
+                *spec.timeline,
+                ScriptedEvent(down, "external_switch", {"slot": (index + 1) % len(spec.team)}),
+                ScriptedEvent(down, "knockout", {"slot": index}),
+                ScriptedEvent(spec.duration * 0.6, "revive", {"slot": index}),
+            ),
+        )
+        for index in range(len(spec.team))
+    ]
 
 
 def _fault_counters() -> dict[str, int]:
@@ -55,6 +77,8 @@ def _fault_counters() -> dict[str, int]:
         "attack_failed": 0,
         "mid_switch_events": 0,
         "switch_stiff_swallowed": 0,
+        "switch_swallowed": 0,
+        "knockout_blocked": 0,
     }
 
 
@@ -92,8 +116,7 @@ class FaultInjectedSimWorld(SimWorld):
         detail: dict[str, Any] | None = None,
     ) -> bool:
         ok = super()._handle_switch_stiffness(char, action_kind, detail)
-        if not ok:
-            self.fault_stats["switch_stiff_swallowed"] += 1
+        self.fault_stats["switch_stiff_swallowed"] = self.switch_stiff_swallows
         return ok
 
     def _sync_vision_snapshots(self) -> None:
@@ -154,9 +177,17 @@ class FaultInjectedSimWorld(SimWorld):
             return False
         return super().do_hold(char, duration=duration, settle=settle)
 
+    def _switch_input_lost(self, target: BaseChar) -> bool:
+        probability = self.fault_profile.switch_swallow_prob
+        if probability > 0 and self._rng.random() < probability:
+            self.fault_stats["switch_swallowed"] += 1
+            return True
+        return False
+
     def do_switch(self, target: BaseChar, *, post_action=None, abort_on_unexpected_switch: bool = False) -> BaseChar:
         if (
-            self.fault_profile.mid_switch_event_prob > 0
+            target is not self._cur_char()
+            and self.fault_profile.mid_switch_event_prob > 0
             and not self.combat.state.boss.broken
             and self._rng.random() < self.fault_profile.mid_switch_event_prob
         ):
@@ -165,7 +196,16 @@ class FaultInjectedSimWorld(SimWorld):
             self.combat.emit("fuzz.stale_during_switch", source=prev)
             self.combat.set_boss(True)
             self.combat.emit("boss.broken")
-        return super().do_switch(target, post_action=post_action, abort_on_unexpected_switch=abort_on_unexpected_switch)
+        from src.combat.combat_events import PreemptBlockedError
+
+        try:
+            return super().do_switch(
+                target, post_action=post_action, abort_on_unexpected_switch=abort_on_unexpected_switch
+            )
+        except PreemptBlockedError:
+            if self._knocked_out(target):
+                self.fault_stats["knockout_blocked"] += 1
+            raise
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -204,10 +244,11 @@ def run_monte_carlo(
         except Exception as exc:
             errors.append(f"run#{i}: {type(exc).__name__}: {exc}")
             continue
+        finally:
+            for k, v in world.fault_stats.items():
+                totals[k] += v
         dps_list.append(float(res["damage"]["dps"]))
         empty_list.append(int(res["summary"]["empty_visits"]))
-        for k, v in world.fault_stats.items():
-            totals[k] += v
         for vio in invariants.check_trace_invariants(res) + invariants.check_no_stale_break_r_locks(world.scheduler):
             violations.append({"run": i, "kind": vio.kind, "message": vio.message})
 

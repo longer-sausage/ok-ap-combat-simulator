@@ -78,5 +78,7 @@ class ProjectTest(unittest.TestCase):
         for value in (-0.1, 1.1, float("nan")):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 FaultProfile(swallow_prob=value)
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                FaultProfile(switch_swallow_prob=value)
         with self.assertRaises(ValueError):
             run_monte_carlo(build_scenarios()[0], FaultProfile(), runs=0)
