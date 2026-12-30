@@ -7,6 +7,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from ok_ap_combat_simulator.build_data import TABLE_VERSION, CombatExport, build
+from ok_ap_combat_simulator.data_cache import TABLE, DataCache
 from tests.support import run_cli
 
 
@@ -98,9 +99,22 @@ class BuildDataTest(unittest.TestCase):
         self.assertFalse((self.work / "reports").exists())
 
     def test_check_reports_drift_without_writing(self) -> None:
-        proc = run_cli("build-data", self.archive.name, self.configs.name, "--check", cwd=self.work)
-        self.assertEqual(proc.returncode, 1)
+        # This synthetic export must never trigger a download of the live game tables.
+        reference = build(self.archive, self.configs) | {"skills": {}}
+        cache = DataCache(self.work / "reference", reference["version"], reference["unity_version"])
+        cache.store(reference)
+        cache.select(True)
+        proc = run_cli(
+            "build-data",
+            self.archive.name,
+            self.configs.name,
+            "--check",
+            cwd=self.work,
+            env={"AP_SIM_CACHE_DIR": str(cache.root), "AP_REPO_ROOT": str(self.work / "absent")},
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("skills", proc.stderr)
+        self.assertEqual(cache.read(TABLE), reference)
         self.assertFalse((self.work / "reports").exists())
 
     def test_mismatched_inputs_do_not_replace_an_existing_output(self) -> None:

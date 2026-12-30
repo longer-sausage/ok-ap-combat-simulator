@@ -15,7 +15,8 @@ from tests.support import run_cli
 
 class DataCacheTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # On Windows TEMP may use an 8.3 alias. Match cache_root's canonical path.
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.cache = DataCache(self.root, 91, 89)
         self.data = {"version": 91, "unity_version": 89, "skills": {"example": {}}}
 
@@ -77,9 +78,10 @@ class DataCacheTests(unittest.TestCase):
     def test_explicit_version_can_be_activated_and_reset_to_the_host_pin(self):
         with patch.dict(os.environ, {"AP_SIM_CACHE_DIR": str(self.root)}):
             pinned = active_cache()
-            self.cache.select(True)
-            self.assertEqual(active_cache(), self.cache)
-            self.cache.select(False)
+            other = DataCache(self.root, pinned.version + 1, pinned.unity_version)
+            other.select(True)
+            self.assertEqual(active_cache(), other)
+            other.select(False)
             self.assertEqual(active_cache(), pinned)
 
     def test_cold_verification_cannot_approve_an_unchecked_trace(self):

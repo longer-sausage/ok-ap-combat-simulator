@@ -15,9 +15,6 @@ from ok_ap_combat_simulator.suites import build_suite
 from ok_ap_combat_simulator.trace import extract_empty_visits
 from tests.host import SkillCastResult
 
-DATA = runtime_data()
-TIMINGS = DATA["timings"]
-
 
 class SwitchStiffnessTest(unittest.TestCase):
     def test_knockout_variants_preserve_events_and_report_only_actual_blocks(self) -> None:
@@ -292,10 +289,12 @@ class SwitchStiffnessTest(unittest.TestCase):
         self.assertGreater(report["fault_stats"]["switch_swallowed"], 0)
 
     def test_replay_data_contains_timings_and_switch_frames(self) -> None:
-        self.assertAlmostEqual(TIMINGS["switch_state"], 0.4, places=3)
-        self.assertAlmostEqual(TIMINGS["enter_dash"], 0.25, places=3)
-        self.assertAlmostEqual(TIMINGS["pre_input"], 0.35, places=3)
-        self.assertGreaterEqual(len(DATA.get("switch_frames", {})), 20)
+        data = runtime_data()
+        timings = data["timings"]
+        self.assertAlmostEqual(timings["switch_state"], 0.4, places=3)
+        self.assertAlmostEqual(timings["enter_dash"], 0.25, places=3)
+        self.assertAlmostEqual(timings["pre_input"], 0.35, places=3)
+        self.assertGreaterEqual(len(data.get("switch_frames", {})), 20)
         self.assertEqual(switch_frame("Morwyn", "entry")["cancel_at_f"], 104)
         self.assertEqual(switch_frame("Ruby", "entry")["cancel_at_f"], 74)
         self.assertEqual(switch_frame("Starborn", "exit")["effect_at_f"], 44)
@@ -429,7 +428,7 @@ class SwitchStiffnessTest(unittest.TestCase):
         self.assertTrue(any(v.kind == "stiff_swallowed_skill_settled" for v in vios))
 
     def test_skill_frames_and_r_cutscene_lock_use_unpacked_durations(self) -> None:
-        self.assertGreaterEqual(len(DATA.get("skill_frames", {})), 20)
+        self.assertGreaterEqual(len(runtime_data().get("skill_frames", {})), 20)
         starborn_r = skill_frame("Starborn", "r")
         self.assertAlmostEqual(starborn_r["cutscene_sec"], 1.7, places=2)
         self.assertAlmostEqual(starborn_r["cancel_at"], 2.5, places=2)
@@ -491,8 +490,9 @@ class SwitchStiffnessTest(unittest.TestCase):
         )
 
     def test_real_energy_sharing_and_dynamic_boss_break(self) -> None:
-        self.assertAlmostEqual(TIMINGS["share_energy_percent"], 0.5, places=3)
-        self.assertAlmostEqual(TIMINGS["pet_share_energy_percent"], 1.0, places=3)
+        timings = runtime_data()["timings"]
+        self.assertAlmostEqual(timings["share_energy_percent"], 0.5, places=3)
+        self.assertAlmostEqual(timings["pet_share_energy_percent"], 1.0, places=3)
         spec = sim.ScenarioSpec(
             name="energy_and_break",
             description="",
